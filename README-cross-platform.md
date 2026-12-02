@@ -9,7 +9,7 @@ It has the same `UsbStream` API, so the rest of the app is unchanged.
 | macOS | IOKit (`usb_stream_iokit.rs`, unchanged) | as upstream |
 | Linux | libusb (vendored 1.0.27) | tested with PureThermal fw 1.3.0 + Lepton 3.5 |
 | Windows x64 | libusb, needs WinUSB driver (Zadig) | tested (Windows 11, Lepton 3.5); native or cross-compiled build |
-| Android | libusb via `UsbStream::open_fd()` (`libusb_wrap_sys_device`) | prepared, not built yet |
+| Android (arm64) | libusb via `UsbStream::open_fd()` (`libusb_wrap_sys_device`) | tested (Lenovo Tab M10 Plus 3rd Gen, Android 16, Lepton 3.5): streaming, controls, unplug/replug |
 
 ## Windows
 
@@ -161,11 +161,35 @@ AGC off, auto-FFC off, polarity, LUT, gain mode and TLinear resolution. The last
 `supports_radiometry()` always return false, which broke spot temperatures. The fix is in
 `camera/lepton.rs` (`get_enum` / `set_enum`, plus read-modify-write of the FFC object).
 
-## Android (planned)
+## Android
 
-* A Kotlin Tauri plugin finds `1e4e:0100` through `UsbManager`, requests permission, opens the device
-  and passes `connection.fileDescriptor` to Rust, which calls `UsbStream::open_fd(fd)`.
-* The ONNX upscaler (`ort`) should be feature-gated off on Android at first.
+How it works:
+
+* `UsbBridge.kt` (in `src-tauri/gen/android`) finds `1e4e:0100` through `UsbManager`. It asks for the
+  **CAMERA** permission first, because Android 9+ grants USB access to a video-class device only to
+  apps that hold it. Then it asks for USB permission, opens the device, claims its interfaces
+  (detaching the kernel UVC driver) and passes `connection.fileDescriptor` to Rust (`android_usb.rs`).
+* `UsbStream::open()` wraps that fd with `libusb_wrap_sys_device`. libusb's auto-detach is off on
+  Android: the interfaces are already claimed on this fd, and `DISCONNECT_CLAIM` would fail with BUSY.
+* Each `UsbStream` holds a lease on the fd until libusb has closed the device. On unplug, Kotlin first
+  revokes the fd, then closes the connection only after the last lease is gone.
+* Plugging in the camera offers to open the app (`USB_DEVICE_ATTACHED` filter in the manifest).
+* The ONNX upscaler (`ort`) is not built for Android; *SR Upscale* has no effect there.
+
+Build (Linux host; JDK 17, Android SDK + NDK, `rustup target add aarch64-linux-android`):
+
+```bash
+npm install
+# adjust JAVA_HOME / ANDROID_HOME / NDK_HOME in android-env.sh, then:
+scripts/build-android.sh             # signed arm64 APK in src-tauri/gen/android/app/build/outputs/apk/
+scripts/build-android.sh --install   # ... and adb install (ADB_SERIAL=<ip>:5555 to pick a device)
+```
+
+The APK is signed with a local key (`~/.android/lepton-local.keystore`, created on first use;
+`KEYSTORE=...` to use another). Since the tablet's USB port is taken by the camera, use adb over
+Wi-Fi (`adb tcpip 5555` once over USB, then `adb connect <ip>:5555`).
+
+Do not re-run `tauri android init`: `src-tauri/gen/android` is committed and contains the USB code.
 
 ## PureThermal firmware
 

@@ -117,6 +117,10 @@ pub struct UsbStream {
     vc_iface: u8,
     claimed: Vec<u8>,
     active: Mutex<Option<ActiveStream>>,
+    /// Android: keeps Kotlin from closing the fd. Fields drop after `Drop::drop`,
+    /// so it is returned only once libusb has closed the device.
+    #[cfg(target_os = "android")]
+    fd_lease: Option<crate::android_usb::FdLease>,
 }
 
 // SAFETY: libusb contexts and handles are thread-safe.
@@ -127,7 +131,24 @@ struct CtxPtr(*mut ffi::libusb_context);
 unsafe impl Send for CtxPtr {}
 
 impl UsbStream {
+    /// Android: open the PureThermal that the Kotlin side opened via UsbManager.
+    #[cfg(target_os = "android")]
+    pub fn open() -> Result<Self, CameraError> {
+        // Lease first: if open_fd fails, the lease is returned after libusb cleaned up.
+        let lease = crate::android_usb::acquire().ok_or(CameraError::DeviceNotFound)?;
+        let mut stream = Self::open_fd(lease.fd as isize)?;
+        stream.fd_lease = Some(lease);
+        Ok(stream)
+    }
+
+    /// Android: present = Kotlin has an opened connection (permission granted).
+    #[cfg(target_os = "android")]
+    pub fn is_present() -> bool {
+        crate::android_usb::available()
+    }
+
     /// Find and open the PureThermal device (desktop platforms).
+    #[cfg(not(target_os = "android"))]
     pub fn open() -> Result<Self, CameraError> {
         let mut ctx = ptr::null_mut();
         let r = unsafe { ffi::libusb_init(&mut ctx) };
@@ -144,7 +165,7 @@ impl UsbStream {
     }
 
     /// Open from an already-opened OS file descriptor (Android `UsbDeviceConnection.getFileDescriptor()`).
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn open_fd(fd: isize) -> Result<Self, CameraError> {
         let mut ctx = ptr::null_mut();
         unsafe {
@@ -165,6 +186,7 @@ impl UsbStream {
     }
 
     /// Whether a PureThermal is attached (device list only; nothing is opened).
+    #[cfg(not(target_os = "android"))]
     #[cfg_attr(windows, allow(dead_code))] // Windows uses the driver check instead
     pub fn is_present() -> bool {
         unsafe {
@@ -193,6 +215,7 @@ impl UsbStream {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn find_and_open(ctx: *mut ffi::libusb_context) -> Result<*mut ffi::libusb_device_handle, CameraError> {
         unsafe {
             let mut list = ptr::null();
@@ -249,6 +272,9 @@ impl UsbStream {
         };
 
         // Linux: let libusb detach/reattach uvcvideo around our claims.
+        // Android: the Kotlin side already claimed the interfaces (force=true) on this
+        // fd; auto-detach would use DISCONNECT_CLAIM, which fails with BUSY on them.
+        #[cfg(not(target_os = "android"))]
         unsafe { ffi::libusb_set_auto_detach_kernel_driver(handle, 1) };
 
         let desc = match Self::read_config_descriptor(handle) {
@@ -283,7 +309,16 @@ impl UsbStream {
         }
         eprintln!("[lepton-getthermal] USB device opened (libusb)");
 
-        Ok(Self { ctx, handle, config, vc_iface, claimed, active: Mutex::new(None) })
+        Ok(Self {
+            ctx,
+            handle,
+            config,
+            vc_iface,
+            claimed,
+            active: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            fd_lease: None,
+        })
     }
 
     /// Read the full configuration descriptor via GET_DESCRIPTOR.
